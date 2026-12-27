@@ -1,0 +1,956 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#000000" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>極簡黑白 GPS 時速表</title>
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Google Fonts: JetBrains Mono & Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@300;400;700;800&display=swap" rel="stylesheet" />
+
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'Noto Sans TC', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+          },
+          colors: {
+            oled: '#000000',
+          }
+        }
+      }
+    };
+  </script>
+
+  <style>
+    /* 基礎重設：純黑 OLED 背景與防誤觸捲動 */
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100dvh;
+      background-color: #000000;
+      color: #ffffff;
+      overflow: hidden;
+      overscroll-behavior: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    }
+
+    /* HUD 左右鏡像翻轉樣式（擋風玻璃反射用） */
+    .hud-mirror {
+      transform: scaleX(-1);
+    }
+
+    /* iOS 風格極簡毛玻璃微透明面板 */
+    .glass-panel {
+      background: rgba(255, 255, 255, 0.06);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+    }
+
+    .glass-btn {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      transition: all 0.2s cubic-bezier(0.25, 0.46, 0.45, 0.94);
+    }
+
+    .glass-btn:active {
+      transform: scale(0.94);
+      background: rgba(255, 255, 255, 0.18);
+    }
+
+    .glass-btn.active {
+      background: #ffffff;
+      color: #000000;
+      border-color: #ffffff;
+    }
+
+    /* 超速警示閃爍動畫 */
+    @keyframes overspeed-pulse {
+      0%, 100% {
+        box-shadow: inset 0 0 0 0 rgba(255, 255, 255, 0);
+      }
+      50% {
+        box-shadow: inset 0 0 0 6px rgba(255, 255, 255, 0.9);
+      }
+    }
+
+    @keyframes text-flash {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    .overspeed-border {
+      animation: overspeed-pulse 0.75s ease-in-out infinite;
+    }
+
+    .overspeed-text {
+      animation: text-flash 0.55s ease-in-out infinite;
+    }
+
+    /* 等寬數字避免寬度跳動 */
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* 自訂極簡黑白滑桿樣式 */
+    input[type="range"].mono-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 4px;
+      background: rgba(255, 255, 255, 0.22);
+      border-radius: 9999px;
+      outline: none;
+    }
+
+    input[type="range"].mono-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: #ffffff;
+      border: 2px solid #000000;
+      box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.5);
+      cursor: pointer;
+    }
+
+    /* 訊號呼吸燈 */
+    @keyframes signal-pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.25; }
+    }
+    .animate-signal {
+      animation: signal-pulse 1.5s ease-in-out infinite;
+    }
+
+    /* 安全區域內距 */
+    .safe-top {
+      padding-top: max(1rem, env(safe-area-inset-top));
+    }
+    .safe-bottom {
+      padding-bottom: max(1rem, env(safe-area-inset-bottom));
+    }
+
+    /* 進度弧線平滑過渡 */
+    #gauge-progress {
+      transition: stroke-dashoffset 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+  </style>
+</head>
+<body class="bg-black text-white">
+  <!-- 主容器（支援 HUD 鏡像翻轉與超速邊框閃爍） -->
+  <div id="app-shell" class="relative w-full h-[100dvh] flex flex-col justify-between px-4 sm:px-6 safe-top safe-bottom transition-transform duration-300">
+
+    <!-- 頂部狀態列：權限狀態、GPS 精度、座標資訊 -->
+    <header class="flex items-center justify-between gap-2 z-10">
+      <!-- 定位權限與訊號狀態（點擊可再次開啟授權引導彈窗） -->
+      <button id="btn-open-gps-modal" class="glass-panel rounded-full px-3 py-1.5 flex items-center gap-2 text-xs active:scale-95 transition">
+        <span id="gps-dot" class="w-2 h-2 rounded-full bg-white/35"></span>
+        <span id="gps-perm-text" class="font-medium tracking-wide text-white/90">尚未授權</span>
+      </button>
+
+      <div class="flex items-center gap-2">
+        <!-- 精度徽章 -->
+        <div class="glass-panel rounded-full px-3 py-1.5 flex items-center gap-1.5 text-xs font-mono tabular-nums text-white/80">
+          <span class="text-white/45">±</span>
+          <span id="accuracy-value">--</span>
+          <span class="text-white/45">m</span>
+        </div>
+        <!-- 模擬模式標籤 -->
+        <span id="sim-badge" class="hidden rounded-full bg-white text-black px-2.5 py-1 text-[11px] font-bold tracking-wider">
+          模擬
+        </span>
+      </div>
+    </header>
+
+    <!-- 中央儀表核心區 -->
+    <main class="flex-1 flex flex-col items-center justify-center min-h-0 py-1">
+      <!-- 動態 SVG 圓弧儀表板 -->
+      <div class="relative w-full max-w-[330px] sm:max-w-[370px] aspect-square flex items-center justify-center">
+        <svg id="speed-gauge" viewBox="0 0 320 320" class="w-full h-full overflow-visible" aria-label="時速儀表">
+          <!-- 刻度線與數字群組（由 JS 動態繪製） -->
+          <g id="gauge-ticks"></g>
+
+          <!-- 背景底弧 (270度弧形，從 135度 到 405度) -->
+          <circle
+            id="gauge-track"
+            cx="160" cy="160" r="132"
+            fill="none"
+            stroke="rgba(255,255,255,0.12)"
+            stroke-width="10"
+            stroke-linecap="round"
+            transform="rotate(135 160 160)"
+          />
+
+          <!-- 超速限速閾值標記線 -->
+          <line id="limit-marker" x1="160" y1="18" x2="160" y2="38" stroke="rgba(255,255,255,0.75)" stroke-width="2.5" stroke-linecap="round" />
+
+          <!-- 動態白色進度弧 -->
+          <circle
+            id="gauge-progress"
+            cx="160" cy="160" r="132"
+            fill="none"
+            stroke="#FFFFFF"
+            stroke-width="10"
+            stroke-linecap="round"
+            transform="rotate(135 160 160)"
+          />
+        </svg>
+
+        <!-- 中央超大時速數值 -->
+        <div class="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+          <div id="overspeed-pill" class="opacity-0 transition-opacity duration-200 mb-1 px-2.5 py-0.5 rounded-full bg-white text-black text-[10px] font-bold tracking-[0.2em]">
+            超速
+          </div>
+          <div id="speed-display" class="font-mono font-extrabold text-[86px] sm:text-[100px] leading-none tracking-tighter tabular-nums text-white">
+            0
+          </div>
+          <div class="mt-2 flex items-center gap-2 text-white/60">
+            <span id="unit-display" class="font-mono text-sm tracking-[0.22em] uppercase">KM/H</span>
+            <span class="text-white/25">|</span>
+            <span id="limit-label" class="font-mono text-xs tabular-nums">限速 70</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 經緯度極簡顯示列 -->
+      <div id="coords-bar" class="mb-2 text-[11px] font-mono tabular-nums text-white/40 tracking-wide">
+        經緯度：-- , --
+      </div>
+
+      <!-- 實用行車數據列：最高 / 平均 / 累計里程 -->
+      <div class="w-full max-w-[360px] grid grid-cols-3 gap-2.5">
+        <div class="glass-panel rounded-2xl py-2.5 px-2 text-center">
+          <div class="text-[10px] tracking-[0.12em] text-white/50 mb-0.5">最高速度</div>
+          <div class="font-mono text-lg font-bold tabular-nums leading-tight" id="max-speed-value">0</div>
+          <div class="text-[10px] font-mono text-white/40 unit-sub">km/h</div>
+        </div>
+
+        <div class="glass-panel rounded-2xl py-2.5 px-2 text-center">
+          <div class="text-[10px] tracking-[0.12em] text-white/50 mb-0.5">平均速度</div>
+          <div class="font-mono text-lg font-bold tabular-nums leading-tight" id="avg-speed-value">0</div>
+          <div class="text-[10px] font-mono text-white/40 unit-sub">km/h</div>
+        </div>
+
+        <div class="glass-panel rounded-2xl py-2.5 px-2 text-center">
+          <div class="text-[10px] tracking-[0.12em] text-white/50 mb-0.5">累計里程</div>
+          <div class="font-mono text-lg font-bold tabular-nums leading-tight" id="trip-distance-value">0.00</div>
+          <div class="text-[10px] font-mono text-white/40" id="distance-unit">km</div>
+        </div>
+      </div>
+    </main>
+
+    <!-- 底部控制區 -->
+    <footer class="w-full max-w-[420px] mx-auto flex flex-col gap-2.5 z-10">
+      <!-- 模擬測試滑桿面板（0, 30, 60, 90, 120 km/h 與自動波動） -->
+      <div id="sim-panel" class="hidden glass-panel rounded-2xl p-3 flex flex-col gap-2.5">
+        <div class="flex items-center justify-between text-xs">
+          <span class="text-white/75 font-medium">模擬測試速度</span>
+          <span class="font-mono tabular-nums text-white"><span id="sim-slider-val">0</span> km/h</span>
+        </div>
+        <input id="sim-slider" type="range" min="0" max="200" step="1" value="0" class="mono-slider" />
+        <div class="grid grid-cols-6 gap-1.5 pt-0.5">
+          <button data-sim-preset="0" class="sim-preset glass-btn rounded-xl py-1.5 text-[11px] font-mono">0</button>
+          <button data-sim-preset="30" class="sim-preset glass-btn rounded-xl py-1.5 text-[11px] font-mono">30</button>
+          <button data-sim-preset="60" class="sim-preset glass-btn rounded-xl py-1.5 text-[11px] font-mono">60</button>
+          <button data-sim-preset="90" class="sim-preset glass-btn rounded-xl py-1.5 text-[11px] font-mono">90</button>
+          <button data-sim-preset="120" class="sim-preset glass-btn rounded-xl py-1.5 text-[11px] font-mono">120</button>
+          <button id="sim-auto-btn" class="glass-btn rounded-xl py-1.5 text-[10px] font-medium">自動波動</button>
+        </div>
+      </div>
+
+      <!-- 進階設定抽屜（量程上限 & 超速警示閾值） -->
+      <div id="settings-panel" class="hidden glass-panel rounded-2xl p-3 flex flex-col gap-3 text-xs">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-white/65 shrink-0">量程上限</span>
+          <div class="flex gap-1.5">
+            <button data-scale="120" class="scale-btn glass-btn rounded-lg px-3 py-1 font-mono">120</button>
+            <button data-scale="160" class="scale-btn glass-btn active rounded-lg px-3 py-1 font-mono">160</button>
+            <button data-scale="200" class="scale-btn glass-btn rounded-lg px-3 py-1 font-mono">200</button>
+          </div>
+        </div>
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-white/65 shrink-0">超速警示</span>
+          <div class="flex gap-1.5">
+            <button data-limit="0" class="limit-btn glass-btn rounded-lg px-2.5 py-1">關</button>
+            <button data-limit="50" class="limit-btn glass-btn rounded-lg px-2.5 py-1 font-mono">50</button>
+            <button data-limit="70" class="limit-btn glass-btn active rounded-lg px-2.5 py-1 font-mono">70</button>
+            <button data-limit="100" class="limit-btn glass-btn rounded-lg px-2.5 py-1 font-mono">100</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 主毛玻璃控制列 -->
+      <nav class="glass-panel rounded-2xl p-1.5 grid grid-cols-6 gap-1">
+        <!-- 單位切換 -->
+        <button id="btn-unit" class="glass-btn rounded-xl py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-[10px]" title="切換單位">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M8 21H3v-5"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/></svg>
+          <span id="btn-unit-label" class="font-mono">km/h</span>
+        </button>
+
+        <!-- HUD 鏡像 -->
+        <button id="btn-hud" class="glass-btn rounded-xl py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-[10px]" title="HUD 鏡像翻轉">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><path d="m16 7 5 5-5 5"/><path d="m8 7-5 5 5 5"/></svg>
+          <span>鏡像</span>
+        </button>
+
+        <!-- 螢幕常亮 -->
+        <button id="btn-wake" class="glass-btn rounded-xl py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-[10px]" title="螢幕常亮">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <span>常亮</span>
+        </button>
+
+        <!-- 模擬模式 -->
+        <button id="btn-sim" class="glass-btn rounded-xl py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-[10px]" title="模擬測試模式">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+          <span>模擬</span>
+        </button>
+
+        <!-- 設定 -->
+        <button id="btn-settings" class="glass-btn rounded-xl py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-[10px]" title="量程與超速設定">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>設定</span>
+        </button>
+
+        <!-- 一鍵歸零 -->
+        <button id="btn-reset" class="glass-btn rounded-xl py-2.5 px-1 flex flex-col items-center justify-center gap-0.5 text-[10px]" title="一鍵歸零">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+          <span>歸零</span>
+        </button>
+      </nav>
+    </footer>
+
+    <!-- 非侵入式提示訊息（取代 alert） -->
+    <div id="toast" class="pointer-events-none fixed left-1/2 -translate-x-1/2 top-16 z-50 opacity-0 transition-opacity duration-250 glass-panel rounded-full px-4 py-2 text-xs text-white whitespace-nowrap shadow-lg">
+    </div>
+  </div>
+
+  <!-- GPS 定位授權引導彈窗（獨立於 app-shell，避免 HUD 鏡像翻轉文字） -->
+  <div id="gps-modal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md px-5">
+    <div class="glass-panel rounded-3xl p-6 w-full max-w-[360px] flex flex-col items-center text-center shadow-2xl">
+      <!-- 圖示 -->
+      <div class="w-12 h-12 rounded-2xl bg-white/10 border border-white/15 flex items-center justify-center mb-4">
+        <svg class="w-6 h-6 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2a7 7 0 0 1 7 7c0 5.25-7 13-7 13S5 14.25 5 9a7 7 0 0 1 7-7z"/>
+          <circle cx="12" cy="9" r="2.5"/>
+        </svg>
+      </div>
+
+      <h2 id="modal-title" class="text-lg font-bold tracking-wide text-white mb-1.5">啟用 GPS 定位測速</h2>
+      <p id="modal-desc" class="text-xs leading-relaxed text-white/65 mb-4">
+        點擊下方按鈕將直接觸發瀏覽器原生位置授權視窗，允許後即可即時顯示車速、精度與里程。
+      </p>
+
+      <!-- 權限狀態徽章 -->
+      <div class="w-full rounded-xl bg-white/5 border border-white/10 py-2 px-3 mb-4 flex items-center justify-between text-xs">
+        <span class="text-white/50">目前定位權限</span>
+        <span id="modal-perm-badge" class="font-bold text-white">尚未授權</span>
+      </div>
+
+      <!-- 錯誤 / 預覽環境受限提示 -->
+      <div id="modal-error-box" class="hidden w-full rounded-xl bg-white/10 border border-white/25 p-3 mb-4 text-left text-[11px] leading-relaxed text-white/90">
+      </div>
+
+      <!-- 動作按鈕 -->
+      <div class="w-full flex flex-col gap-2.5">
+        <button id="btn-request-gps" class="w-full rounded-2xl bg-white text-black font-bold text-sm py-3 active:scale-[0.98] transition">
+          啟用 GPS 定位
+        </button>
+        <button id="btn-modal-sim" class="w-full glass-btn rounded-2xl text-white font-medium text-sm py-2.5">
+          切換至模擬模式
+        </button>
+        <button id="btn-close-modal" class="w-full py-1.5 text-xs text-white/45 hover:text-white/80 transition">
+          稍後再說
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    /**
+     * 極簡黑白 GPS 時速顯示器核心邏輯
+     */
+    const state = {
+      unit: 'kmh',             // 'kmh' | 'mph'
+      maxScaleKmh: 160,        // 120 | 160 | 200
+      speedLimitKmh: 70,       // 0 (關閉) | 50 | 70 | 100
+      permissionState: 'prompt', // 'prompt' | 'granted' | 'denied'
+      isHudMirror: false,
+      isSimMode: false,
+      isSimAuto: false,
+      currentSpeedKmh: 0,
+      maxSpeedKmh: 0,
+      avgSamplesSum: 0,
+      avgSamplesCount: 0,
+      tripDistanceKm: 0,
+      lastCoords: null,
+      lastTimestamp: null,
+      accuracy: null,
+      watchId: null,
+      wakeLock: null,
+      simTimer: null,
+      simAutoPhase: 0,
+      toastTimer: null,
+    };
+
+    // SVG 圓弧幾何常數
+    const RADIUS = 132;
+    const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
+    const ARC_SPAN_DEG = 270;
+    const ARC_LENGTH = CIRCUMFERENCE * (ARC_SPAN_DEG / 360);
+    const START_DEG = 135;
+
+    // DOM 快取
+    const el = {
+      appShell: document.getElementById('app-shell'),
+      gpsDot: document.getElementById('gps-dot'),
+      gpsPermText: document.getElementById('gps-perm-text'),
+      accuracyValue: document.getElementById('accuracy-value'),
+      simBadge: document.getElementById('sim-badge'),
+      coordsBar: document.getElementById('coords-bar'),
+      gaugeTrack: document.getElementById('gauge-track'),
+      gaugeProgress: document.getElementById('gauge-progress'),
+      gaugeTicks: document.getElementById('gauge-ticks'),
+      limitMarker: document.getElementById('limit-marker'),
+      speedDisplay: document.getElementById('speed-display'),
+      overspeedPill: document.getElementById('overspeed-pill'),
+      unitDisplay: document.getElementById('unit-display'),
+      limitLabel: document.getElementById('limit-label'),
+      maxSpeedValue: document.getElementById('max-speed-value'),
+      avgSpeedValue: document.getElementById('avg-speed-value'),
+      tripDistanceValue: document.getElementById('trip-distance-value'),
+      distanceUnit: document.getElementById('distance-unit'),
+      simPanel: document.getElementById('sim-panel'),
+      simSlider: document.getElementById('sim-slider'),
+      simSliderVal: document.getElementById('sim-slider-val'),
+      simAutoBtn: document.getElementById('sim-auto-btn'),
+      settingsPanel: document.getElementById('settings-panel'),
+      btnUnit: document.getElementById('btn-unit'),
+      btnUnitLabel: document.getElementById('btn-unit-label'),
+      btnHud: document.getElementById('btn-hud'),
+      btnWake: document.getElementById('btn-wake'),
+      btnSim: document.getElementById('btn-sim'),
+      btnSettings: document.getElementById('btn-settings'),
+      btnReset: document.getElementById('btn-reset'),
+      btnOpenGpsModal: document.getElementById('btn-open-gps-modal'),
+      gpsModal: document.getElementById('gps-modal'),
+      modalPermBadge: document.getElementById('modal-perm-badge'),
+      modalErrorBox: document.getElementById('modal-error-box'),
+      btnRequestGps: document.getElementById('btn-request-gps'),
+      btnModalSim: document.getElementById('btn-modal-sim'),
+      btnCloseModal: document.getElementById('btn-close-modal'),
+      toast: document.getElementById('toast'),
+    };
+
+    // 顯示簡短提示訊息
+    function showToast(msg) {
+      if (state.toastTimer) clearTimeout(state.toastTimer);
+      el.toast.textContent = msg;
+      el.toast.classList.remove('opacity-0');
+      el.toast.classList.add('opacity-100');
+      state.toastTimer = setTimeout(() => {
+        el.toast.classList.remove('opacity-100');
+        el.toast.classList.add('opacity-0');
+      }, 2400);
+    }
+
+    // 單位換算工具
+    const formatSpeed = (kmh) => (state.unit === 'kmh' ? kmh : kmh * 0.621371);
+    const formatDistance = (km) => (state.unit === 'kmh' ? km : km * 0.621371);
+
+    // Haversine 公式計算兩組座標距離（公里）
+    function haversineKm(lat1, lon1, lat2, lon2) {
+      const R = 6371;
+      const toRad = (deg) => (deg * Math.PI) / 180;
+      const dLat = toRad(lat2 - lat1);
+      const dLon = toRad(lon2 - lon1);
+      const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+        Math.sin(dLon / 2) * Math.sin(dLon / 2);
+      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      return R * c;
+    }
+
+    // 更新定位權限狀態顯示（頂部徽章與彈窗同步）
+    function updatePermissionUI(permState, customStatusText = null) {
+      state.permissionState = permState;
+      const labelMap = {
+        prompt: '尚未授權',
+        granted: '已允許',
+        denied: '已拒絕',
+      };
+      const displayText = customStatusText || labelMap[permState] || '尚未授權';
+
+      el.gpsPermText.textContent = displayText;
+      el.modalPermBadge.textContent = labelMap[permState] || '尚未授權';
+
+      el.gpsDot.className = 'w-2 h-2 rounded-full';
+      if (state.isSimMode) {
+        el.gpsDot.classList.add('bg-white');
+      } else if (permState === 'granted') {
+        el.gpsDot.classList.add('bg-white');
+      } else if (permState === 'denied') {
+        el.gpsDot.classList.add('bg-white/20');
+      } else {
+        el.gpsDot.classList.add('bg-white/45', 'animate-signal');
+      }
+    }
+
+    // 偵測初始瀏覽器定位權限狀態
+    async function checkPermissionState() {
+      if (!('permissions' in navigator) || !navigator.permissions.query) return;
+      try {
+        const res = await navigator.permissions.query({ name: 'geolocation' });
+        updatePermissionUI(res.state);
+        if (res.state === 'granted') {
+          closeGpsModal();
+          startWatchPosition();
+        }
+        res.addEventListener('change', () => {
+          updatePermissionUI(res.state);
+        });
+      } catch (_) {
+        // 部分瀏覽器或框架不支援 permissions.query，維持預設提示
+      }
+    }
+
+    function openGpsModal(errorMsg = '') {
+      el.gpsModal.classList.remove('hidden');
+      if (errorMsg) {
+        el.modalErrorBox.textContent = errorMsg;
+        el.modalErrorBox.classList.remove('hidden');
+      } else {
+        el.modalErrorBox.classList.add('hidden');
+      }
+    }
+
+    function closeGpsModal() {
+      el.gpsModal.classList.add('hidden');
+    }
+
+    // 繪製圓弧底軌與刻度線
+    function renderGaugeScale() {
+      el.gaugeTrack.setAttribute('stroke-dasharray', `${ARC_LENGTH} ${CIRCUMFERENCE}`);
+      el.gaugeProgress.setAttribute('stroke-dasharray', `${ARC_LENGTH} ${CIRCUMFERENCE}`);
+
+      const ticksGroup = el.gaugeTicks;
+      ticksGroup.innerHTML = '';
+
+      const majorStep = 20;
+      const minorCount = state.maxScaleKmh / 10;
+
+      for (let i = 0; i <= minorCount; i++) {
+        const value = i * 10;
+        const ratio = value / state.maxScaleKmh;
+        const angleDeg = START_DEG + ratio * ARC_SPAN_DEG;
+        const angleRad = (angleDeg * Math.PI) / 180;
+        const isMajor = value % majorStep === 0;
+
+        const rOuter = 148;
+        const rInner = isMajor ? 139 : 143;
+
+        const x1 = 160 + rInner * Math.cos(angleRad);
+        const y1 = 160 + rInner * Math.sin(angleRad);
+        const x2 = 160 + rOuter * Math.cos(angleRad);
+        const y2 = 160 + rOuter * Math.sin(angleRad);
+
+        const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+        line.setAttribute('x1', x1.toFixed(1));
+        line.setAttribute('y1', y1.toFixed(1));
+        line.setAttribute('x2', x2.toFixed(1));
+        line.setAttribute('y2', y2.toFixed(1));
+        line.setAttribute('stroke', isMajor ? 'rgba(255,255,255,0.68)' : 'rgba(255,255,255,0.22)');
+        line.setAttribute('stroke-width', isMajor ? '2' : '1.2');
+        line.setAttribute('stroke-linecap', 'round');
+        ticksGroup.appendChild(line);
+
+        if (isMajor && (value % 40 === 0 || value === state.maxScaleKmh)) {
+          const rLabel = 112;
+          const lx = 160 + rLabel * Math.cos(angleRad);
+          const ly = 160 + rLabel * Math.sin(angleRad) + 4;
+          const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+          text.setAttribute('x', lx.toFixed(1));
+          text.setAttribute('y', ly.toFixed(1));
+          text.setAttribute('text-anchor', 'middle');
+          text.setAttribute('fill', 'rgba(255,255,255,0.45)');
+          text.setAttribute('font-size', '11');
+          text.setAttribute('font-family', 'JetBrains Mono, monospace');
+          text.textContent = Math.round(formatSpeed(value));
+          ticksGroup.appendChild(text);
+        }
+      }
+
+      updateLimitMarker();
+    }
+
+    // 更新限速標記線
+    function updateLimitMarker() {
+      if (state.speedLimitKmh <= 0) {
+        el.limitMarker.setAttribute('opacity', '0');
+        el.limitLabel.textContent = '限速 關';
+        return;
+      }
+
+      const ratio = Math.min(1, state.speedLimitKmh / state.maxScaleKmh);
+      const angleDeg = START_DEG + ratio * ARC_SPAN_DEG;
+      const angleRad = (angleDeg * Math.PI) / 180;
+
+      const x1 = 160 + 123 * Math.cos(angleRad);
+      const y1 = 160 + 123 * Math.sin(angleRad);
+      const x2 = 160 + 141 * Math.cos(angleRad);
+      const y2 = 160 + 141 * Math.sin(angleRad);
+
+      el.limitMarker.setAttribute('x1', x1.toFixed(1));
+      el.limitMarker.setAttribute('y1', y1.toFixed(1));
+      el.limitMarker.setAttribute('x2', x2.toFixed(1));
+      el.limitMarker.setAttribute('y2', y2.toFixed(1));
+      el.limitMarker.setAttribute('opacity', '0.9');
+
+      el.limitLabel.textContent = `限速 ${Math.round(formatSpeed(state.speedLimitKmh))}`;
+    }
+
+    // 更新畫面數據
+    function updateUI() {
+      el.speedDisplay.textContent = Math.round(formatSpeed(state.currentSpeedKmh));
+
+      const progressRatio = Math.max(0, Math.min(1, state.currentSpeedKmh / state.maxScaleKmh));
+      el.gaugeProgress.setAttribute('stroke-dashoffset', (ARC_LENGTH * (1 - progressRatio)).toFixed(2));
+
+      // 超速警示閃爍
+      const isOverspeed = state.speedLimitKmh > 0 && state.currentSpeedKmh > state.speedLimitKmh;
+      el.appShell.classList.toggle('overspeed-border', isOverspeed);
+      el.speedDisplay.classList.toggle('overspeed-text', isOverspeed);
+      el.overspeedPill.classList.toggle('opacity-100', isOverspeed);
+      el.overspeedPill.classList.toggle('opacity-0', !isOverspeed);
+
+      // 單位
+      const unitText = state.unit === 'kmh' ? 'km/h' : 'mph';
+      el.unitDisplay.textContent = unitText.toUpperCase();
+      el.btnUnitLabel.textContent = unitText;
+      el.distanceUnit.textContent = state.unit === 'kmh' ? 'km' : 'mi';
+      document.querySelectorAll('.unit-sub').forEach((n) => (n.textContent = unitText));
+
+      // 最高、平均、里程
+      el.maxSpeedValue.textContent = Math.round(formatSpeed(state.maxSpeedKmh));
+      const avgKmh = state.avgSamplesCount > 0 ? state.avgSamplesSum / state.avgSamplesCount : 0;
+      el.avgSpeedValue.textContent = Math.round(formatSpeed(avgKmh));
+      el.tripDistanceValue.textContent = formatDistance(state.tripDistanceKm).toFixed(2);
+      el.accuracyValue.textContent = state.accuracy !== null ? Math.round(state.accuracy) : '--';
+    }
+
+    // 寫入速度樣本
+    function applySpeedSample(speedKmh, distIncrementKm = 0) {
+      const cleanSpeed = Math.max(0, speedKmh);
+      state.currentSpeedKmh = cleanSpeed;
+
+      if (cleanSpeed > state.maxSpeedKmh) state.maxSpeedKmh = cleanSpeed;
+      if (cleanSpeed >= 1) {
+        state.avgSamplesSum += cleanSpeed;
+        state.avgSamplesCount += 1;
+      }
+      if (distIncrementKm > 0) state.tripDistanceKm += distIncrementKm;
+
+      updateUI();
+    }
+
+    // 處理 GPS 座標更新
+    function handlePositionUpdate(pos) {
+      if (state.isSimMode) return;
+
+      const { latitude, longitude, speed, accuracy } = pos.coords;
+      state.accuracy = accuracy;
+      updatePermissionUI('granted', '已允許');
+      el.coordsBar.textContent = `經緯度：${latitude.toFixed(5)} , ${longitude.toFixed(5)}`;
+
+      let speedKmh = 0;
+      let distKm = 0;
+
+      if (state.lastCoords && state.lastTimestamp) {
+        const deltaSec = (pos.timestamp - state.lastTimestamp) / 1000;
+        const d = haversineKm(state.lastCoords.lat, state.lastCoords.lon, latitude, longitude);
+
+        if (accuracy <= 45 && d > 0.003 && d < 0.5 && deltaSec > 0.2) {
+          distKm = d;
+          if (speed === null || Number.isNaN(speed)) {
+            speedKmh = (d / deltaSec) * 3600;
+          }
+        }
+      }
+
+      if (speed !== null && !Number.isNaN(speed)) {
+        speedKmh = speed * 3.6;
+        if (speedKmh < 1.2) speedKmh = 0;
+      }
+
+      state.lastCoords = { lat: latitude, lon: longitude };
+      state.lastTimestamp = pos.timestamp;
+      applySpeedSample(speedKmh, distKm);
+    }
+
+    // 處理定位錯誤（包含 iframe 權限原則封鎖偵測）
+    function handlePositionError(err) {
+      if (state.isSimMode) return;
+
+      const msg = (err.message || '').toLowerCase();
+      const isPolicyBlocked =
+        msg.includes('permissions policy') ||
+        msg.includes('disabled in this document') ||
+        msg.includes('iframe');
+
+      if (err.code === err.PERMISSION_DENIED || isPolicyBlocked) {
+        updatePermissionUI('denied', '已拒絕');
+        const reason = isPolicyBlocked
+          ? '目前預覽視窗框架（iframe）限制了瀏覽器定位權限，無法跳出原生授權視窗。建議先切換至「模擬模式」測試，或將此檔案存到手機 Chrome 中直接開啟。'
+          : '定位權限已被拒絕。請點擊 Chrome 網址列左側圖示 →「權限」→ 允許「位置資訊」，或直接切換至「模擬模式」體驗完整儀表板。';
+        openGpsModal(reason);
+      } else if (err.code === err.POSITION_UNAVAILABLE) {
+        openGpsModal('目前無法取得 GPS 衛星訊號，請確認裝置已開啟定位服務，或先使用「模擬模式」。');
+      } else if (err.code === err.TIMEOUT) {
+        showToast('GPS 定位逾時，正在持續重試...');
+      }
+    }
+
+    // 點擊按鈕直接呼叫 getCurrentPosition() 觸發原生權限視窗
+    function requestGPSPermission() {
+      if (!('geolocation' in navigator)) {
+        openGpsModal('此瀏覽器不支援 GPS 定位功能，請點擊下方按鈕切換至「模擬模式」。');
+        return;
+      }
+
+      el.modalErrorBox.classList.add('hidden');
+      el.btnRequestGps.textContent = '正在等待授權...';
+
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          el.btnRequestGps.textContent = '啟用 GPS 定位';
+          closeGpsModal();
+          handlePositionUpdate(pos);
+          startWatchPosition();
+          showToast('GPS 定位已啟用');
+        },
+        (err) => {
+          el.btnRequestGps.textContent = '重新請求 GPS 定位';
+          handlePositionError(err);
+        },
+        {
+          enableHighAccuracy: true,
+          maximumAge: 0,
+          timeout: 10000,
+        }
+      );
+    }
+
+    // 持續監聽位置變化
+    function startWatchPosition() {
+      if (state.watchId !== null) {
+        navigator.geolocation.clearWatch(state.watchId);
+      }
+      state.watchId = navigator.geolocation.watchPosition(
+        handlePositionUpdate,
+        handlePositionError,
+        {
+          enableHighAccuracy: true,
+          maximumAge: 1000,
+          timeout: 10000,
+        }
+      );
+    }
+
+    // Wake Lock 螢幕常亮
+    async function toggleWakeLock() {
+      if (!('wakeLock' in navigator)) {
+        showToast('此瀏覽器不支援螢幕常亮功能');
+        return;
+      }
+      if (state.wakeLock) {
+        try { await state.wakeLock.release(); } catch (_) {}
+        state.wakeLock = null;
+        el.btnWake.classList.remove('active');
+        showToast('已關閉螢幕常亮');
+        return;
+      }
+      try {
+        state.wakeLock = await navigator.wakeLock.request('screen');
+        el.btnWake.classList.add('active');
+        showToast('螢幕常亮已開啟');
+        state.wakeLock.addEventListener('release', () => {
+          state.wakeLock = null;
+          el.btnWake.classList.remove('active');
+        });
+      } catch (_) {
+        showToast('無法取得螢幕常亮鎖定');
+      }
+    }
+
+    document.addEventListener('visibilitychange', async () => {
+      if (document.visibilityState === 'visible' && el.btnWake.classList.contains('active') && !state.wakeLock) {
+        try { state.wakeLock = await navigator.wakeLock.request('screen'); } catch (_) {}
+      }
+    });
+
+    // 模擬模式控制
+    function setSimMode(enabled) {
+      state.isSimMode = enabled;
+      el.btnSim.classList.toggle('active', enabled);
+      el.simPanel.classList.toggle('hidden', !enabled);
+      el.simBadge.classList.toggle('hidden', !enabled);
+
+      if (enabled) {
+        closeGpsModal();
+        el.settingsPanel.classList.add('hidden');
+        el.btnSettings.classList.remove('active');
+        state.accuracy = 3;
+        el.coordsBar.textContent = '經緯度：25.06150 , 121.48810（模擬）';
+        updatePermissionUI(state.permissionState, '模擬測試中');
+        startSimLoop();
+        showToast('已切換至模擬模式');
+      } else {
+        state.isSimAuto = false;
+        el.simAutoBtn.classList.remove('active');
+        stopSimLoop();
+        el.simSlider.value = 0;
+        el.simSliderVal.textContent = 0;
+        applySpeedSample(0, 0);
+        el.coordsBar.textContent = '經緯度：-- , --';
+        updatePermissionUI(state.permissionState);
+        if (state.permissionState === 'granted') {
+          startWatchPosition();
+        }
+      }
+    }
+
+    function startSimLoop() {
+      stopSimLoop();
+      state.simTimer = setInterval(() => {
+        if (state.isSimAuto) {
+          state.simAutoPhase += 0.08;
+          const wave = (Math.sin(state.simAutoPhase) + 1) / 2;
+          const simulated = Math.round(wave * state.maxScaleKmh * 0.9);
+          el.simSlider.value = simulated;
+          el.simSliderVal.textContent = simulated;
+          applySpeedSample(simulated, (simulated / 3600) * 0.2);
+        } else {
+          const val = Number(el.simSlider.value);
+          applySpeedSample(val, (val / 3600) * 0.2);
+        }
+      }, 200);
+    }
+
+    function stopSimLoop() {
+      if (state.simTimer) {
+        clearInterval(state.simTimer);
+        state.simTimer = null;
+      }
+    }
+
+    // 綁定事件
+    el.btnOpenGpsModal.addEventListener('click', () => openGpsModal());
+    el.btnRequestGps.addEventListener('click', requestGPSPermission);
+    el.btnModalSim.addEventListener('click', () => setSimMode(true));
+    el.btnCloseModal.addEventListener('click', closeGpsModal);
+
+    el.btnUnit.addEventListener('click', () => {
+      state.unit = state.unit === 'kmh' ? 'mph' : 'kmh';
+      renderGaugeScale();
+      updateUI();
+    });
+
+    el.btnHud.addEventListener('click', () => {
+      state.isHudMirror = !state.isHudMirror;
+      el.appShell.classList.toggle('hud-mirror', state.isHudMirror);
+      el.btnHud.classList.toggle('active', state.isHudMirror);
+      showToast(state.isHudMirror ? '已開啟 HUD 左右鏡像' : '已關閉 HUD 鏡像');
+    });
+
+    el.btnWake.addEventListener('click', toggleWakeLock);
+    el.btnSim.addEventListener('click', () => setSimMode(!state.isSimMode));
+
+    el.simSlider.addEventListener('input', (e) => {
+      state.isSimAuto = false;
+      el.simAutoBtn.classList.remove('active');
+      const val = Number(e.target.value);
+      el.simSliderVal.textContent = val;
+      applySpeedSample(val, 0);
+    });
+
+    document.querySelectorAll('.sim-preset').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.isSimAuto = false;
+        el.simAutoBtn.classList.remove('active');
+        const val = Number(btn.dataset.simPreset);
+        el.simSlider.value = val;
+        el.simSliderVal.textContent = val;
+        applySpeedSample(val, 0);
+      });
+    });
+
+    el.simAutoBtn.addEventListener('click', () => {
+      state.isSimAuto = !state.isSimAuto;
+      el.simAutoBtn.classList.toggle('active', state.isSimAuto);
+    });
+
+    el.btnSettings.addEventListener('click', () => {
+      const isHidden = el.settingsPanel.classList.toggle('hidden');
+      el.btnSettings.classList.toggle('active', !isHidden);
+      if (!isHidden && state.isSimMode) {
+        el.simPanel.classList.add('hidden');
+      } else if (isHidden && state.isSimMode) {
+        el.simPanel.classList.remove('hidden');
+      }
+    });
+
+    document.querySelectorAll('.scale-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.scale-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.maxScaleKmh = Number(btn.dataset.scale);
+        el.simSlider.max = state.maxScaleKmh;
+        renderGaugeScale();
+        updateUI();
+      });
+    });
+
+    document.querySelectorAll('.limit-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.limit-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.speedLimitKmh = Number(btn.dataset.limit);
+        updateLimitMarker();
+        updateUI();
+      });
+    });
+
+    el.btnReset.addEventListener('click', () => {
+      state.maxSpeedKmh = state.currentSpeedKmh;
+      state.avgSamplesSum = 0;
+      state.avgSamplesCount = 0;
+      state.tripDistanceKm = 0;
+      updateUI();
+      showToast('已歸零最高速度、平均速度與里程');
+    });
+
+    // 初始化
+    window.addEventListener('load', () => {
+      renderGaugeScale();
+      updateUI();
+      checkPermissionState();
+    });
+  </script>
+</body>
+</html>
